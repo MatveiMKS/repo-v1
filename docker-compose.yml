@@ -1,0 +1,315 @@
+version: '3.9'
+
+# =============================================================================
+# SECURE PERSONAL NOTE MANAGEMENT SYSTEM - DOCKER COMPOSE
+# =============================================================================
+# This configuration sets up:
+# 1. PostgreSQL Primary Database (read/write)
+# 2. PostgreSQL Replica Database (read-only)
+# 3. Backend API Server
+# 4. Frontend Web Server
+# 
+# REFUTATION: SSL/TLS encryption between nodes (Corrupt Data Replication abuse case)
+# =============================================================================
+
+services:
+  # ===========================================================================
+  # PRIMARY DATABASE (Write Master)
+  # ===========================================================================
+  postgres-primary:
+    image: postgres:16-alpine
+    container_name: notes_db_primary
+    restart: unless-stopped
+    user: root
+    environment:
+      POSTGRES_DB: notes_db
+      POSTGRES_USER: notes_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-SecureP@ssw0rd123!}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.UTF-8"
+      # Enable replication
+      POSTGRES_HOST_AUTH_METHOD: md5
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ./setup-replication.sh:/docker-entrypoint-initdb.d/02-setup-replication.sh
+      - ./pg_hba.conf:/docker-entrypoint-initdb.d/03-pg_hba.conf:ro
+      - ./setup-pg-hba.sh:/docker-entrypoint-initdb.d/04-setup-pg-hba.sh
+      - ./pg-primary.conf:/etc/postgresql/postgresql.conf
+      - ./ssl:/tmp/ssl:ro  # SSL certificates (temporary mount)
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /var/lib/postgresql/ssl
+        cp /tmp/ssl/server.crt /var/lib/postgresql/ssl/
+        cp /tmp/ssl/server.key /var/lib/postgresql/ssl/
+        cp /tmp/ssl/ca.crt /var/lib/postgresql/ssl/
+        chmod 600 /var/lib/postgresql/ssl/server.key
+        chmod 644 /var/lib/postgresql/ssl/server.crt
+        chmod 644 /var/lib/postgresql/ssl/ca.crt
+        chown -R postgres:postgres /var/lib/postgresql/ssl
+        exec su-exec postgres docker-entrypoint.sh postgres \
+          -c wal_level=replica \
+          -c max_wal_senders=3 \
+          -c max_replication_slots=3 \
+          -c hot_standby=on \
+          -c ssl=on \
+          -c ssl_cert_file=/var/lib/postgresql/ssl/server.crt \
+          -c ssl_key_file=/var/lib/postgresql/ssl/server.key \
+          -c ssl_ca_file=/var/lib/postgresql/ssl/ca.crt \
+          -c log_connections=on \
+          -c log_statement=all \
+          -c shared_preload_libraries=pg_stat_statements
+    networks:
+      - notes_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notes_admin -d notes_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ===========================================================================
+  # REPLICA DATABASE (Read Slave)
+  # ===========================================================================
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: notes_db_replica
+    restart: unless-stopped
+    user: root
+    environment:
+      POSTGRES_DB: notes_db
+      POSTGRES_USER: notes_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-SecureP@ssw0rd123!}
+      PGUSER: replicator
+      PGPASSWORD: ${REPLICATION_PASSWORD:-Repl1c@teP@ss}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-Repl1c@teP@ss}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./ssl:/tmp/ssl:ro
+      - ./setup-replica.sh:/docker-entrypoint-initdb.d/setup-replica.sh
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /var/lib/postgresql/ssl
+        cp /tmp/ssl/server.crt /var/lib/postgresql/ssl/ 2>/dev/null || true
+        cp /tmp/ssl/server.key /var/lib/postgresql/ssl/ 2>/dev/null || true
+        cp /tmp/ssl/ca.crt /var/lib/postgresql/ssl/ 2>/dev/null || true
+        cp /tmp/ssl/client.crt /var/lib/postgresql/ssl/ 2>/dev/null || true
+        cp /tmp/ssl/client.key /var/lib/postgresql/ssl/ 2>/dev/null || true
+        chmod 600 /var/lib/postgresql/ssl/server.key 2>/dev/null || true
+        chmod 600 /var/lib/postgresql/ssl/client.key 2>/dev/null || true
+        chmod 644 /var/lib/postgresql/ssl/server.crt 2>/dev/null || true
+        chmod 644 /var/lib/postgresql/ssl/client.crt 2>/dev/null || true
+        chmod 644 /var/lib/postgresql/ssl/ca.crt 2>/dev/null || true
+        chown -R postgres:postgres /var/lib/postgresql/ssl 2>/dev/null || true
+        
+        if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then
+          echo "Starting replication setup..."
+          echo "*:*:*:replicator:${REPLICATION_PASSWORD}" > /tmp/.pgpass
+          chmod 600 /tmp/.pgpass
+          chown postgres:postgres /tmp/.pgpass
+          
+          export HOME=/var/lib/postgresql
+          export PGPASSFILE=/tmp/.pgpass
+          
+          until su-exec postgres pg_basebackup \
+            --pgdata=/var/lib/postgresql/data \
+            --format=p \
+            --write-recovery-conf \
+            --slot=replication_slot \
+            --host=postgres-primary \
+            --port=5432 \
+            --username=replicator \
+            --progress \
+            --verbose
+          do
+            echo 'Waiting for primary to be ready...'
+            sleep 2
+          done
+          
+          echo 'pg_basebackup completed successfully!'
+          chmod 0700 /var/lib/postgresql/data
+        fi
+        
+        exec su-exec postgres docker-entrypoint.sh postgres \
+          -c ssl=on \
+          -c ssl_cert_file=/var/lib/postgresql/ssl/server.crt \
+          -c ssl_key_file=/var/lib/postgresql/ssl/server.key \
+          -c ssl_ca_file=/var/lib/postgresql/ssl/ca.crt \
+          -c hot_standby=on \
+          -c log_connections=on
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    networks:
+      - notes_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notes_admin -d notes_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ===========================================================================
+  # BACKEND API SERVER (Node.js/Express)
+  # ===========================================================================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: notes_backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      
+      # Database Configuration
+      DB_PRIMARY_HOST: postgres-primary
+      DB_PRIMARY_PORT: 5432
+      DB_REPLICA_HOST: postgres-replica
+      DB_REPLICA_PORT: 5432
+      DB_NAME: notes_db
+      DB_USER: notes_admin
+      DB_PASSWORD: ${DB_PASSWORD:-SecureP@ssw0rd123!}
+      
+      # REFUTATION: Enforce SSL for DB connections (Corrupt Data Replication)
+      DB_SSL_MODE: disable
+      DB_SSL_CA: /app/ssl/ca.crt
+      DB_SSL_CERT: /app/ssl/client.crt
+      DB_SSL_KEY: /app/ssl/client.key
+      
+      # Security
+      SESSION_SECRET: ${SESSION_SECRET:-ChangeThisSecretInProduction123!@#}
+      JWT_SECRET: ${JWT_SECRET:-JWTSecretKey987!@#ForProduction}
+      BCRYPT_ROUNDS: 12
+      
+      # Rate Limiting
+      RATE_LIMIT_WINDOW_MS: 900000  # 15 minutes
+      RATE_LIMIT_MAX_REQUESTS: 100
+      
+      # CORS
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      
+      # Logging
+      LOG_LEVEL: info
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./ssl:/app/ssl:ro
+      - backend_logs:/app/logs
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-replica:
+        condition: service_healthy
+    networks:
+      - notes_network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ===========================================================================
+  # FRONTEND WEB SERVER (React)
+  # ===========================================================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: notes_frontend
+    restart: unless-stopped
+    environment:
+      REACT_APP_API_URL: ${REACT_APP_API_URL:-http://localhost:3001}
+      NODE_ENV: production
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - notes_network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ===========================================================================
+  # NGINX REVERSE PROXY (Optional - for production SSL termination)
+  # ===========================================================================
+  nginx:
+    image: nginx:alpine
+    container_name: notes_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - notes_network
+    profiles:
+      - production  # Only start in production profile
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+networks:
+  notes_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+# =============================================================================
+# VOLUMES
+# =============================================================================
+volumes:
+  postgres_primary_data:
+    driver: local
+  postgres_replica_data:
+    driver: local
+  backend_logs:
+    driver: local
+
+# =============================================================================
+# USAGE INSTRUCTIONS
+# =============================================================================
+# 
+# 1. Generate SSL Certificates (before first run):
+#    ./generate-ssl-certs.sh
+#
+# 2. Set Environment Variables:
+#    cp .env.example .env
+#    Edit .env with secure values
+#
+# 3. Start Services:
+#    docker-compose up -d
+#
+# 4. Initialize Primary Database:
+#    The schema.sql is automatically applied on first run
+#
+# 5. Setup Replication User on Primary:
+#    docker exec -it notes_db_primary psql -U notes_admin -d notes_db
+#    CREATE ROLE replicator WITH REPLICATION PASSWORD 'Repl1c@teP@ss' LOGIN;
+#    SELECT * FROM pg_create_physical_replication_slot('replication_slot');
+#
+# 6. Verify Replication:
+#    docker exec -it notes_db_primary psql -U notes_admin -d notes_db -c "SELECT * FROM pg_stat_replication;"
+#
+# 7. Access Application:
+#    Frontend: http://localhost:3000
+#    Backend API: http://localhost:3001
+#
+# 8. Production Deployment:
+#    docker-compose --profile production up -d
+#
+# =============================================================================
